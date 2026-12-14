@@ -4,6 +4,8 @@ import (
 	"basic-app/apperrors"
 	"basic-app/auth"
 	"basic-app/config"
+	"crypto/sha256"
+	"encoding/hex"
 
 	"basic-app/dto"
 	"basic-app/models"
@@ -18,12 +20,17 @@ import (
 	"golang.org/x/crypto/bcrypt"
 )
 
+type LoginRateLimiter interface {
+	Allow(key string) (bool, time.Duration)
+}
+
 type AuthService struct {
 	userRepository         repository.UserRepository
 	refreshTokenRepository repository.RefreshTokenRepository
 	settingsService        *SettingsService
 	totpService            *TOTPService
 	config                 config.Config
+	loginAccountLimiter    LoginRateLimiter
 }
 
 func NewAuthService(
@@ -31,6 +38,7 @@ func NewAuthService(
 	refreshTokenRepository repository.RefreshTokenRepository,
 	settingsService *SettingsService,
 	totpService *TOTPService,
+	loginAccountLimiter LoginRateLimiter,
 	cfg config.Config,
 ) *AuthService {
 	return &AuthService{
@@ -38,12 +46,12 @@ func NewAuthService(
 		refreshTokenRepository: refreshTokenRepository,
 		settingsService:        settingsService,
 		totpService:            totpService,
+		loginAccountLimiter:    loginAccountLimiter,
 		config:                 cfg,
 	}
 }
 
-// RegisterCustomer creates a new customer account.
-
+// RegisterUser creates a new customer account.
 func (s *AuthService) RegisterUser(
 	ctx context.Context,
 	req *dto.RegisterRequest,
@@ -237,6 +245,13 @@ func (s *AuthService) Login(
 		return nil, apperrors.ErrInvalidCredentials
 	}
 
+	// Retrieve application settings.
+	settings, err := s.settingsService.GetSettings(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	// Find user using the supplied identifier.
 	user, err := s.userRepository.FindByLoginIdentifier(
 		ctx,
 		identifier,
@@ -244,17 +259,25 @@ func (s *AuthService) Login(
 
 	if err != nil {
 		if errors.Is(err, apperrors.ErrUserNotFound) {
+			// Preserve existing unknown-identifier rate limiting.
+			if s.loginAccountLimiter != nil {
+				hash := sha256.Sum256([]byte(identifier))
+				accountKey := "unknown:" + hex.EncodeToString(hash[:])
+
+				allowed, _ := s.loginAccountLimiter.Allow(accountKey)
+
+				if !allowed {
+					return nil, apperrors.ErrRateLimited
+				}
+			}
+
 			return nil, apperrors.ErrInvalidCredentials
 		}
 
 		return nil, err
 	}
 
-	settings, err := s.settingsService.GetSettings(ctx)
-	if err != nil {
-		return nil, err
-	}
-
+	// Determine whether the submitted identifier is enabled.
 	loginAllowed := false
 
 	switch identifier {
@@ -271,8 +294,22 @@ func (s *AuthService) Login(
 		loginAllowed = settings.LoginWithPhone
 	}
 
+	// Disabled identifiers must not affect account-level
+	// rate limiting.
 	if !loginAllowed {
 		return nil, apperrors.ErrInvalidCredentials
+	}
+
+	// Apply shared account-level rate limiting only after
+	// confirming that the submitted identifier is enabled.
+	if s.loginAccountLimiter != nil {
+		accountKey := "user:" + user.ID.String()
+
+		allowed, _ := s.loginAccountLimiter.Allow(accountKey)
+
+		if !allowed {
+			return nil, apperrors.ErrRateLimited
+		}
 	}
 
 	if !user.Status {
@@ -600,4 +637,10 @@ func (s *AuthService) getTOTPEncryptionService() (
 	return NewTOTPEncryptionService(
 		s.config.TOTPEncryptionKey,
 	)
+}
+
+func (s *AuthService) SetLoginAccountLimiter(
+	limiter LoginRateLimiter,
+) {
+	s.loginAccountLimiter = limiter
 }
